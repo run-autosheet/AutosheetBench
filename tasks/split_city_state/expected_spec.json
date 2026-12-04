@@ -7,5 +7,9 @@
         "San-Diego": ["San Diego"]
       }
     }
-  ]
+  ],
+  "preservedColumns": {
+    "sheet": "Customers",
+    "splitColumn": "D"
+  }
 }

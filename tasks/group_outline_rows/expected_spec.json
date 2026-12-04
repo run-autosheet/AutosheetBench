@@ -8,5 +8,8 @@
         "allowCategorySubtotals": true
       }
     ]
+  },
+  "answerIntegrity": {
+    "preservedInput": false
   }
 }
