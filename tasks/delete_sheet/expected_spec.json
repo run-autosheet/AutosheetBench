@@ -5,6 +5,9 @@
       "Models",
       "Archive"
     ],
+    "removedSheets": [
+      "Petty Cashbook"
+    ],
     "forbiddenSheets": [
       "Petty Cashbook"
     ],

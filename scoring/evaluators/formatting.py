@@ -10,6 +10,7 @@ try:
         score_ratio,
     )
     from .sheets_compat import fill_unexported_pivot_cells
+    from .number_display import colour as number_colour, display
 except ImportError:  # pragma: no cover
     from common import (
         iter_range_cells,
@@ -20,8 +21,10 @@ except ImportError:  # pragma: no cover
         score_ratio,
     )
     from sheets_compat import fill_unexported_pivot_cells
+    from number_display import colour as number_colour, display
 
 import re
+from datetime import datetime
 
 from openpyxl.utils.cell import get_column_letter, range_boundaries
 
@@ -97,10 +100,94 @@ def number_formats_match(actual, expected):
         return actual == expected
     return canonical_number_format(actual) == canonical_number_format(expected)
 
+_CURRENCY_CHARACTERS = frozenset("$€£¥₹")
+
+def number_format_kind(format_code):
+    """Classify a number format as percent, currency, date, number or general."""
+    key = canonical_number_format(format_code) or ()
+    codes = [value for kind, value in key if kind == "code"]
+    text = "".join(value for _, value in key)
+    if not key or text.lower() == "general":
+        return "general"
+    if "%" in codes:
+        return "percent"
+    if any(character in text for character in _CURRENCY_CHARACTERS):
+        return "currency"
+    if set(codes) & set("ymdhs") and not set(codes) & set("0#?"):
+        return "date"
+    return "number"
+
 # ---------------------------------------------------------------------------
 # Colour families. Formatting conventions name colours loosely ("inputs in
 # blue", "navy header"), so checks compare families resolved through the
 # workbook theme rather than exact hex values.
+
+_THEME_ORDER = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3",
+                "accent4", "accent5", "accent6", "hlink", "folHlink"]
+
+def _theme_hexes(wb):
+    import xml.etree.ElementTree as ET
+    theme = getattr(wb, "loaded_theme", None)
+    if not theme:
+        return {}
+    ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+    try:
+        scheme = ET.fromstring(theme).find(".//a:clrScheme", ns)
+    except ET.ParseError:
+        return {}
+    palette = {}
+    for entry in list(scheme) if scheme is not None else []:
+        name = entry.tag.split("}")[-1]
+        srgb = entry.find("a:srgbClr", ns)
+        system = entry.find("a:sysClr", ns)
+        if srgb is not None:
+            palette[name] = srgb.get("val")
+        elif system is not None:
+            palette[name] = system.get("lastClr")
+    return {index: palette.get(name) for index, name in enumerate(_THEME_ORDER) if palette.get(name)}
+
+def _apply_tint(hex_rgb, tint):
+    import colorsys
+    r, g, b = (int(hex_rgb[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    l = l * (1 + tint) if tint < 0 else l * (1 - tint) + tint
+    r, g, b = colorsys.hls_to_rgb(h, l, s)
+    return "".join(f"{round(value * 255):02X}" for value in (r, g, b))
+
+def resolve_color(color, theme_hexes, default=None):
+    """Return RRGGBB for an openpyxl colour (rgb, theme+tint or indexed)."""
+    if color is None:
+        return default
+    kind = getattr(color, "type", None)
+    if kind == "rgb" and isinstance(color.rgb, str):
+        return color.rgb[-6:].upper()
+    if kind == "theme" and color.theme is not None:
+        base = theme_hexes.get(int(color.theme))
+        return _apply_tint(base, float(color.tint or 0)) if base else default
+    if kind == "indexed" and color.indexed is not None:
+        from openpyxl.styles.colors import COLOR_INDEX
+        index = int(color.indexed)
+        if index == 64:  # system foreground: automatic text colour
+            return default
+        return COLOR_INDEX[index][-6:].upper() if index < len(COLOR_INDEX) else default
+    return default
+
+def color_family(hex_rgb):
+    """black, white, gray, red, orange, yellow, green, cyan, blue or purple."""
+    import colorsys
+    if not hex_rgb:
+        return None
+    r, g, b = (int(hex_rgb[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    if v < 0.2:
+        return "black"
+    if s < 0.15:
+        return "white" if v > 0.9 else "gray"
+    hue = h * 360
+    for limit, name in ((20, "red"), (45, "orange"), (70, "yellow"), (170, "green"),
+                        (200, "cyan"), (260, "blue"), (340, "purple"), (361, "red")):
+        if hue < limit:
+            return name
 
 def _has_fill(cell):
     return cell.fill is not None and cell.fill.patternType is not None
@@ -223,8 +310,31 @@ def _property_matches(cell, prop, expected):
     if prop == "numberFormat" and isinstance(expected, dict):
         return _currency_number_format_matches(actual, expected)
     if prop == "numberFormat":
-        return number_formats_match(actual, expected)
+        return number_formats_match(actual, expected) or _displays_like(cell, actual, expected)
     return actual == expected
+
+_NUMBER_PROBES = (1234567.891, 0.5, 12.0)
+_PERCENT_PROBES = (0.5, 0.0345, 1.2534)
+_DATE_PROBES = (datetime(2027, 1, 5, 9, 7, 3), datetime(2026, 11, 23, 18, 45, 30))
+
+def _displays_like(cell, actual, expected):
+    """A different code that shows the same text: the cell's own value, plus
+    probe values so a code that only happens to match today's value fails."""
+    value = cell.value
+    if isinstance(value, str) and value.startswith("="):
+        return False  # No cached value to show: keep the code comparison.
+    # A colour the expected code gives this cell (negatives in red) must be the
+    # same; where it gives none, any colour but white shows the value.
+    wanted_colour, shown_colour = number_colour(value, expected), number_colour(value, actual)
+    if (wanted_colour and shown_colour != wanted_colour) or (not wanted_colour and shown_colour == "white"):
+        return False
+    kind = number_format_kind(expected)
+    probes = {"date": _DATE_PROBES, "percent": _PERCENT_PROBES}.get(kind, _NUMBER_PROBES)
+    for item in (value, *probes):
+        shown, wanted = display(item, actual), display(item, expected)
+        if shown is None or wanted is None or shown.strip() != wanted.strip():
+            return False
+    return True
 
 def _normalize_formula_list(values, preserve_anchors=False):
     normalized = []

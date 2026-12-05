@@ -35,5 +35,12 @@
         "range": "F2:F1001"
       }
     ]
+  },
+  "answerIntegrity": {
+    "revisedColumns": {
+      "Sheet1": [
+        "C"
+      ]
+    }
   }
 }
