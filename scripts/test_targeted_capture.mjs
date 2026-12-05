@@ -457,6 +457,19 @@ test('Sheets chart mapping preserves canonical names across renamed and reordere
   assert.match(resolveSheetsChartIdentity({...target,chartName:'Absent'},output,input).chartIdentityError,/Canonical input/);
 });
 
+test('Sheets binds a sole untitled or renamed chart by native ID and unchanged anchor',()=>{
+  const target={kind:'chart',sheetName:'Data',chartName:'Chart 1',chartIndex:1};
+  const input=[{...target,chartTitle:'',anchorCell:'F2'}];
+  const output=[{...target,chartTitle:'Revenue',anchorCell:'F2'}];
+  const native=[{sheetName:'Data',chartId:123,chartTitle:'Revenue'}];
+  const result=resolveSheetsChartIdentity(target,output,input,native);
+  assert.equal(result.nativeUniqueChart,true);assert.equal(result.nativeChartId,123);
+  assert.equal(result.nativeChartTitle,'Revenue');
+  assert.ok(resolveSheetsChartIdentity(target,[{...output[0],anchorCell:'G2'}],input,native).chartIdentityError);
+  assert.ok(resolveSheetsChartIdentity(target,output,input,[...native,{...native[0],chartId:456}]).chartIdentityError);
+  assert.ok(resolveSheetsChartIdentity(target,output,input,[{...native[0],chartTitle:'Other'}]).chartIdentityError);
+});
+
 test('Sheets selects a unique native title instead of DOM ordinal and rejects title drift',async t=>{
   const {bytes}=await fixture(t,'google_sheets'),tab=sheetsTab(bytes),original=tab.playwright.evaluate;
   let charts=[{x:10,y:20,width:50,height:60,label:'Other chart  Press Enter'},
@@ -582,6 +595,20 @@ test('Sheets export automation refuses historical/active installation and a revi
   fs.writeFileSync(path.join(dir,'metadata.json'),JSON.stringify(staged));
   await assert.rejects(()=>workflow.exportAndCapture(async()=>workbook),/revision changed/);
   assert.equal(tab.shots,0);assert.equal(fs.existsSync(path.join(dir,IMAGE_MANIFEST)),false);
+});
+
+test('a stopped runner can restore an opted-in terminal capture only before its first export',async t=>{
+  const {dir,workbook,bytes,metadata}=await fixture(t,'google_sheets');
+  const taskJson=captureSpec(dir),tab=sheetsTab(bytes);
+  const getSpreadsheetState=async()=>({id:'sheet-id',version:'1',modifiedTime:'2026-11-01T00:00:00Z',sheets:[{sheetId:1,title:'Data'}]});
+  fs.unlinkSync(workbook);
+  Object.assign(metadata,{status:'success',startedAt:'2026-11-01T00:00:00Z',endedAt:'2026-11-01T00:01:00Z',browserTabId:String(tab.id),captureAutomation:{schemaVersion:'atomic-capture-automation/v1'},artifacts:{}});
+  fs.writeFileSync(path.join(dir,'metadata.json'),JSON.stringify(metadata));
+  const before=fs.readFileSync(path.join(dir,'metadata.json'));
+  assert.ok(createAtomicSheetsEvidenceWorkflow({taskJson,taskDir:dir,tab,getSpreadsheetState,resumeBeforeExport:true}));
+  assert.deepEqual(fs.readFileSync(path.join(dir,'metadata.json')),before);
+  fs.writeFileSync(path.join(dir,'output.xlsx'),'existing');
+  assert.throws(()=>createAtomicSheetsEvidenceWorkflow({taskJson,taskDir:dir,tab,getSpreadsheetState,resumeBeforeExport:true}),/new prepared attempt/);
 });
 
 test('Sheets retry without its native browser session is reported unavailable, without recapturing or exporting',async t=>{

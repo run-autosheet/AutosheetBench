@@ -38,5 +38,13 @@
         "caseInsensitive": true
       }
     ]
+  },
+  "answerIntegrity": {
+    "revisedColumns": {
+      "Sheet1": [
+        "B",
+        "D"
+      ]
+    }
   }
 }

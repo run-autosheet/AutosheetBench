@@ -57,5 +57,13 @@
         "range": "G2:G999"
       }
     ]
+  },
+  "answerIntegrity": {
+    "revisedColumns": {
+      "Sheet1": [
+        "B",
+        "D"
+      ]
+    }
   }
 }

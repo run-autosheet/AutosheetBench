@@ -41,5 +41,10 @@
         "caseInsensitive": true
       }
     ]
+  },
+  "preservedRecords": {
+    "sheet": "Sheet1",
+    "lastColumn": "J",
+    "lastRecordRow": 1001
   }
 }
