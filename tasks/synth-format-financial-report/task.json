@@ -23,7 +23,7 @@
   "compare": {
     "sheetScreenshots": [
       {
-        "sheet": "Financial Report",
+        "sheet": "Sheet1",
         "range": "A1:G16"
       }
     ]
