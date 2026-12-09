@@ -104,7 +104,7 @@
       {
         "sheet": "Sheet1",
         "range": "D2:D1001",
-        "min": 500,
+        "min": 100,
         "includeValues": false
       },
       {

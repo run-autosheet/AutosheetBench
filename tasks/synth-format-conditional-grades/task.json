@@ -22,7 +22,7 @@
   "compare": {
     "sheetScreenshots": [
       {
-        "sheet": "Student Grades",
+        "sheet": "Sheet1",
         "range": "A1:F26"
       }
     ]

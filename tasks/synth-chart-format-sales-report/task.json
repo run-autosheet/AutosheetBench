@@ -23,7 +23,7 @@
   "compare": {
     "sheetScreenshots": [
       {
-        "sheet": "Sales Report",
+        "sheet": "Sheet1",
         "range": "A1:D13"
       }
     ],
