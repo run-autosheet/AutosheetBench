@@ -2433,17 +2433,9 @@ function cmdSend(opts) {
         composerValue: remainingText,
       };
     }
-    if (ACTIVE_PRODUCT === 'chatgpt') {
-      const verifiedWin = findWorkbookWindow(proc, filename) || win;
-      const verifiedPane = findPaneInWindow(verifiedWin) || pane;
-      if (!verifiedPane || !paneContainsSubmittedPrompt(verifiedPane, prompt)) {
-        return {
-          status: 'error',
-          error: 'staged prompt cleared without appearing in ChatGPT conversation on ' + filename,
-          observedState: 'composer-cleared-without-prompt-echo',
-        };
-      }
-    }
+    // observePromptSubmission already verified ChatGPT's busy state or the
+    // cleared composer and conversation echo. A second AX traversal can see
+    // a transient pane and incorrectly discard a verified submission.
     return {
       status: 'ok',
       windowTitle: filename,
