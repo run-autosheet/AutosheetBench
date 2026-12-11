@@ -211,7 +211,7 @@
       "reasoning": "Medium"
     },
     {
-      "id": "autosheet-in-sheets-gpt-6-2-astra-medium",
+      "id": "autosheet-in-sheets-gpt-6-2-astra-low",
       "product": "Autosheet in Sheets",
       "productKey": "gpt-for-sheets",
       "connector": null,
@@ -219,7 +219,7 @@
       "section": "Sheets Addins",
       "branded": true,
       "model": "GPT-6.2 Astra",
-      "reasoning": "Medium"
+      "reasoning": "Low"
     },
     {
       "id": "chatgpt-in-excel-gpt-6-2-sol-medium",

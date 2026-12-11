@@ -47,7 +47,8 @@ function safeOutput(output,runsRoot) {
 function configuration(manifest) {
   const merged=getExternalConfigMergeInfo(manifest);
   const identity=[merged?.id||manifest.id,manifest.platform||'unknown',manifest.connector||'',manifest.surface||''];
-  return {id:`config-${hash(JSON.stringify(identity)).slice(0,16)}`,label:clean(merged?.label||manifest.label||manifest.id),
+  let id=`config-${hash(JSON.stringify(identity)).slice(0,16)}`;
+  return {id,label:clean(merged?.label||manifest.label||manifest.id),
     product:clean(merged?.productLabel||manifest.product||manifest.source||'Not recorded'),
     model:clean(manifest.modelLabel||manifest.model||'Not recorded'),
     reasoning:clean(manifest.reasoningEffort||manifest.reasoning||'Not recorded'),

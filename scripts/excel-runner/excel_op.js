@@ -471,7 +471,7 @@ function findTextarea(paneOrWin) {
     // Current Copilot builds expose the editable Chat input as AXComboBox.
     // Match its label so model/source selectors cannot become the composer.
     if (role !== 'AXTextArea' && role !== 'AXTextField' &&
-        !(role === 'AXComboBox' && /chat input/i.test(elementText(el)))) return false;
+        !(role === 'AXComboBox' && /chat input|type your message/i.test(elementText(el)))) return false;
     try { return el.enabled() !== false; } catch (e) { return true; }
   });
 }
@@ -500,6 +500,13 @@ function findAgentButton(paneOrWin) {
     if (role !== 'AXButton') return false;
     const label = elementText(el);
     return !label || /\b(send|stop)\b/i.test(label);
+  });
+}
+
+function findClaudeSendButton(pane) {
+  return findFirstReverseLimitedLight(pane, 160, (el, role) => {
+    if (role !== 'AXButton' || !/^send(?: message)?$/i.test(firstReadableElementText(el).trim())) return false;
+    try { return el.enabled() !== false; } catch (e) { return false; }
   });
 }
 
@@ -823,13 +830,13 @@ function expandCopilotReasoning(root) {
 }
 
 function isFinalAnswerMarker(el, role) {
+  if (ACTIVE_PRODUCT === 'claude') {
+    return role === 'AXButton' && /\bcopy\s+message\b/i.test(readableElementText(el));
+  }
   const label = readableElementText(el);
   if (ACTIVE_PRODUCT === 'gptforwork') {
     return (role === 'AXButton' || role === 'AXPopUpButton') &&
       /\bcopy\s+(conversation|response|answer)\b/i.test(label);
-  }
-  if (ACTIVE_PRODUCT === 'claude') {
-    return role === 'AXButton' && /\bcopy\s+message\b/i.test(label);
   }
   if (ACTIVE_PRODUCT === 'copilot') {
     return role === 'AXToolbar' && /\bmessage\s+actions\b/i.test(label);
@@ -848,7 +855,8 @@ function findCopilotCompletionMarker(root) {
 
 function countFinalAnswerMarkers(root) {
   let count = 0;
-  walkTree(root, 0, (el, role) => {
+  const walk = ACTIVE_PRODUCT === 'claude' ? walkTreeLight : walkTree;
+  walk(root, 0, (el, role) => {
     if (isFinalAnswerMarker(el, role)) count += 1;
     return false;
   });
@@ -1378,7 +1386,7 @@ function readAgentState(paneRoot) {
       role === 'AXButton' && /^stop generating\b/i.test(readableElementText(el)));
     if (tailStop) return 'busy';
     const chatInput = findFirstShallow(paneRoot, 12, (el, role) =>
-      (role === 'AXTextArea' || role === 'AXTextField') && /chat input/i.test(elementText(el)));
+      (role === 'AXTextArea' || role === 'AXTextField' || role === 'AXComboBox') && /chat input|type your message/i.test(elementText(el)));
     if (chatInput) return 'idle';
   }
   if (ACTIVE_PRODUCT === 'claude') {
@@ -1401,6 +1409,11 @@ function readAgentState(paneRoot) {
       try { return el.enabled() !== false; } catch (e) { return true; }
     });
     if (stop) return 'busy';
+    // The current composer can expose only its empty Send message control.
+    // cmdCheck still requires a new Copy message marker to finish the turn.
+    const send = findFirstReverseLimitedLight(paneRoot, 180, (el, role) =>
+      role === 'AXButton' && /^send message(?:\s*\||$)/i.test(readableElementText(el)));
+    if (send) return 'idle';
     const reply = findFirstReverseLimitedLight(paneRoot, 300, (el, role) =>
       (role === 'AXTextArea' || role === 'AXTextField' || role === 'AXStaticText') &&
       /^reply(?:\s*\||$)/i.test(readableElementText(el)));
@@ -1680,6 +1693,22 @@ function findChatgptModelTrigger(pane) {
   });
 }
 
+function findChatgptPickerChoice(pane, trigger, label) {
+  const choice = findExactConfigControl(pane, label, false);
+  if (choice) return choice;
+  let menus = [];
+  try { menus = trigger.menus(); } catch (e) {}
+  for (let i = 0; menus && i < menus.length; i++) {
+    const menuChoice = findExactConfigControl(menus[i], label, false);
+    if (menuChoice) return menuChoice;
+  }
+  return null;
+}
+
+function clickChatgptPickerControl(control, Excel, SE) {
+  return Boolean(control) && (clickControlAtAxCenter(Excel, SE, control) || pressAxControl(control, Excel, SE));
+}
+
 function findClaudePopupChoice(trigger, expectedModel) {
   if (!trigger) return null;
   const token = configToken(expectedModel);
@@ -1695,6 +1724,16 @@ function findClaudePopupChoice(trigger, expectedModel) {
   return findFirstReverseLimitedLight(trigger, 100, (el, role) => {
     if (role !== 'AXMenuItem' && role !== 'AXButton' && role !== 'AXStaticText') return false;
     return configToken(readableElementText(el)) === token;
+  });
+}
+
+function findClaudeResponseModelChoice(pane, expectedModel) {
+  const expected = configToken(expectedModel);
+  return findFirstReverseLimitedLight(pane, 220, (el, role) => {
+    if (role !== 'AXButton' && role !== 'AXMenuItem') return false;
+    const title = getTitle(el) || getDescription(el) || getValue(el);
+    const model = title.trim().match(/^[a-z][a-z ]+ \d+(?:\.\d+)?(?=\s|$)/i);
+    return model !== null && configToken(model[0]) === expected;
   });
 }
 
@@ -1785,21 +1824,32 @@ function ensureExpectedConfiguration(pane, opts, Excel, SE) {
   if (ACTIVE_PRODUCT === 'chatgpt' && scan.model && expectedModel &&
       configToken(scan.model) !== configToken(expectedModel)) {
     const trigger = findChatgptModelTrigger(pane);
-    if (pressAxControl(trigger, Excel, SE)) {
+    // The WebView's picker can report an AX click as successful without
+    // opening. Prefer the same native click used for this pane's composer.
+    if (clickChatgptPickerControl(trigger, Excel, SE)) {
       actions.push('opened model and thinking effort selector');
-      delay(0.2);
-      let choice = findExactConfigControl(pane, expectedModel, false);
-      if (!choice && trigger) {
-        let menus = [];
-        try { menus = trigger.menus(); } catch (e) {}
-        for (let i = 0; menus && i < menus.length && !choice; i++) {
-          choice = findExactConfigControl(menus[i], expectedModel, false);
-        }
-      }
-      if (pressAxControl(choice, Excel, SE)) {
+      delay(0.4);
+      const choice = findChatgptPickerChoice(pane, trigger, expectedModel);
+      if (clickChatgptPickerControl(choice, Excel, SE)) {
         actions.push('selected model ' + expectedModel);
         delay(0.3);
+        scan = scanConfigurationPane(pane);
       }
+    }
+  }
+  if (ACTIVE_PRODUCT === 'chatgpt' && scan.model && expectedReasoning &&
+      (!expectedModel || configToken(scan.model) === configToken(expectedModel)) &&
+      configToken(scan.reasoning) !== configToken(expectedReasoning)) {
+    const trigger = findChatgptModelTrigger(pane);
+    let choice = findChatgptPickerChoice(pane, trigger, expectedReasoning);
+    if (!choice && clickChatgptPickerControl(trigger, Excel, SE)) {
+      actions.push('opened thinking effort selector');
+      delay(0.4);
+      choice = findChatgptPickerChoice(pane, trigger, expectedReasoning);
+    }
+    if (clickChatgptPickerControl(choice, Excel, SE)) {
+      actions.push('selected reasoning ' + expectedReasoning);
+      delay(0.3);
     }
   }
   if (ACTIVE_PRODUCT === 'claude' && expectedModel && configToken(scan.model) !== configToken(expectedModel)) {
@@ -1818,7 +1868,11 @@ function ensureExpectedConfiguration(pane, opts, Excel, SE) {
       let choice = null;
       scan = scanConfigurationPane(pane);
       if (configToken(scan.model) !== configToken(expectedModel)) {
-        choice = findClaudePopupChoice(trigger, expectedModel);
+        // The current response-options panel exposes model buttons alongside
+        // the trigger. Legacy pop-up options remain children of the trigger.
+        choice = findClaudePopupChoice(trigger, expectedModel) ||
+          findClaudeResponseModelChoice(pane, expectedModel) ||
+          findExactConfigControl(pane, expectedModel, false);
       }
       if (configToken(scan.model) === configToken(expectedModel) || pressAxControl(choice, Excel, SE)) {
         actions.push('selected model ' + expectedModel);
@@ -1860,7 +1914,8 @@ function ensureExpectedConfiguration(pane, opts, Excel, SE) {
         (expectedModel || '<any model>') + ' / ' +
         (expectedReasoning || '<any reasoning>') + ', observed ' +
         (actualModel || '<unavailable model>') + ' / ' +
-        (actualReasoning || '<unavailable reasoning>'),
+        (actualReasoning || '<unavailable reasoning>') +
+        (ACTIVE_PRODUCT === 'chatgpt' && actions.length ? ' (' + actions.join('; ') + ')' : ''),
       expectedModel,
       expectedReasoning,
       actualModel,
@@ -2345,6 +2400,19 @@ function cmdSend(opts) {
       };
     } else {
       let clicked = false;
+      if (ACTIVE_PRODUCT === 'claude') {
+        // A staged coordinate can become Stop as soon as the composer submits.
+        // Resolve an enabled Send button and press it once before observing.
+        const liveSendButton = findClaudeSendButton(pane);
+        if (!liveSendButton) {
+          return { status: 'error', error: 'enabled Claude Send button not found on ' + filename };
+        }
+        submittedAtEpochMs = nowMs();
+        try { liveSendButton.actions.byName('AXPress').perform(); clicked = true; }
+        catch (e) {
+          return { status: 'error', error: 'Claude Send could not be verified on ' + filename };
+        }
+      }
       if (Number.isFinite(opts.sendX) && Number.isFinite(opts.sendY)) {
         submittedAtEpochMs = nowMs();
         clicked = clickAtScreenPoint(Excel, SE, opts.sendX, opts.sendY, false);
@@ -2365,12 +2433,12 @@ function cmdSend(opts) {
         filename,
         pane,
         textArea,
-        2500,
+        ACTIVE_PRODUCT === 'claude' ? 5000 : 2500,
         prompt
       );
       remainingText = submission.submitted ? '' : String(submission.composerValue || '').trim();
     }
-    if (remainingText) {
+    if (remainingText && ACTIVE_PRODUCT !== 'claude') {
       if (ACTIVE_PRODUCT === 'gptforwork') {
         focusGptForWorkComposer(Excel, SE, textArea, win);
         try { textArea.attributes.byName('AXFocused').value = true; } catch (e) {}
@@ -3331,6 +3399,11 @@ function cmdCheck(opts) {
   const finalAnswerDetected = Number.isFinite(opts.finalAnswerCountBefore) &&
     Number.isFinite(finalAnswerCount) &&
     finalAnswerCount > opts.finalAnswerCountBefore;
+  if (state === 'idle' && !finalAnswerDetected && findFirstReverseLimitedLight(pane, 120, (el, role) =>
+    role === 'AXStaticText' && /^you stopped claude['’]s response\.?$/i.test(firstReadableElementText(el).trim()))) {
+    return { status: 'error', state: 'stopped', failureStage: 'response-stopped',
+      error: 'Claude reported that its response was stopped', observedAtEpochMs: stateObservedAtEpochMs };
+  }
   return {
     status: 'ok',
     state,
@@ -3365,7 +3438,7 @@ function cmdArtifactReady(opts) {
   if (!pane) return { status: 'error', error: 'pane not found on ' + filename, ready: false };
 
   const allowed = ['Allow once', 'Always allow', 'Allow'].map(normText);
-  const permissionButton = findFirstReverseLimited(pane, 300, (el, role) => {
+  const permissionButton = findFirstReverseLimitedLight(pane, 300, (el, role) => {
     if (role !== 'AXButton') return false;
     const label = normText(elementText(el));
     return allowed.some(item => label === item || label.indexOf(item + ' ') === 0);
@@ -3377,23 +3450,20 @@ function cmdArtifactReady(opts) {
   const expectedFinalAnswerCount = Number.isFinite(opts.expectedFinalAnswerCount)
     ? opts.expectedFinalAnswerCount
     : null;
-  const idleComposer = findFirstReverseLimitedLight(pane, 300, (el, role) =>
-    (role === 'AXTextArea' || role === 'AXTextField' || role === 'AXStaticText') &&
-    /(?:Ask Claude for help, or \/ for skills|Reply,\s*or\s*\/skillify\s*to\s*save this process)/i.test(readableElementText(el)));
-  const liveStop = findFirstReverseLimitedLight(pane, 160, (el, role) =>
-    role === 'AXButton' && /^Stop(?:\s|$)/i.test(readableElementText(el)));
   // Claude can remount its controls after a long workbook operation. In that
   // state the normal Send/Stop probe reports missing even though every prompt
   // has a final Copy-message response and the composer is empty. Treat that
   // exact, count-backed state as terminal without weakening permission/input
   // safeguards or relying on a previous turn's response.
-  const countBackedTerminal = (
-    state !== 'idle' &&
-    expectedFinalAnswerCount !== null &&
-    finalAnswerCount >= expectedFinalAnswerCount &&
-    Boolean(idleComposer) &&
-    !liveStop
-  );
+  const canCheckRemountedComposer = state !== 'idle' && expectedFinalAnswerCount !== null &&
+    finalAnswerCount >= expectedFinalAnswerCount;
+  const idleComposer = canCheckRemountedComposer &&
+    findFirstReverseLimitedLight(pane, 300, (el, role) =>
+      (role === 'AXTextArea' || role === 'AXTextField' || role === 'AXStaticText') &&
+      /(?:Ask Claude for help, or \/ for skills|Reply,\s*or\s*\/skillify\s*to\s*save this process)/i.test(readableElementText(el)));
+  const liveStop = idleComposer && findFirstReverseLimitedLight(pane, 160, (el, role) =>
+    role === 'AXButton' && /^Stop(?:\s|$)/i.test(readableElementText(el)));
+  const countBackedTerminal = Boolean(idleComposer) && !liveStop;
   return {
     status: 'ok',
     ready: (state === 'idle' || countBackedTerminal) && !permission && inputRequests.active === 0,
