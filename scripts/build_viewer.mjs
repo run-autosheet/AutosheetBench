@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {copyPublicationFile} from './atomic_publication_media.mjs';
 import {parseArgs} from 'node:util';
 import {bundleInspector} from './bundle_viewer.mjs';
 import {hash,validatePublicDataset} from '../lib/publicResults.mjs';
@@ -58,7 +59,7 @@ export async function buildPublicInspector({bundle,output,curation,evaluationInv
   fs.mkdirSync(target,{recursive:true});
   try {
     for(const file of files){fs.mkdirSync(path.dirname(path.join(target,file)),{recursive:true});fs.copyFileSync(path.join(input,file),path.join(target,file));}
-    for(const entry of recordings.files){fs.mkdirSync(path.dirname(path.join(target,entry.file)),{recursive:true});fs.copyFileSync(entry.source,path.join(target,entry.file));}
+    for(const entry of recordings.files){fs.mkdirSync(path.dirname(path.join(target,entry.file)),{recursive:true});copyPublicationFile(entry.source,path.join(target,entry.file));}
     for(const file of ['index.html'])fs.copyFileSync(path.join(sourceRoot,'viewer',file),path.join(target,file));
     const renderer=await bundleInspector({sourceRoot,output:target});
     const model=fs.readFileSync(path.join(sourceRoot,'viewer/model.mjs'),'utf8').replace(/^export /gm,'');
