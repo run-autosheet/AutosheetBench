@@ -121,6 +121,7 @@ export async function captureTargetedSheetsImages(tab, plan, {measureTarget, ver
       fs.writeFileSync(outputFile, cropped, {flag: 'wx'});
       if (verifySource) await verifySource();
       return {kind, file, source, clip, viewport, pixelCrop: crop,
+        ...(kind==='document' && observed.capturedRange?{capturedRange:observed.capturedRange}:{}),
         ...(kind==='chart' && observed.nativeChartLabel?{nativeChartLabel:observed.nativeChartLabel}:{}),
         sourceScreenshot, sourceScreenshotSha256: imageHash(sourceFile),
         capturedAt: new Date().toISOString(), sha256: imageHash(outputFile)};

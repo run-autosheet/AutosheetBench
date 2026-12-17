@@ -506,7 +506,9 @@ int main(int argc, const char *argv[]) {
         }
         WaitForFlag(delegate, @"finished", 5);
 
-        NSString *failure = error.localizedDescription ?: delegate.failure;
+        // A stream failure can precede shutdown; do not hide its cause behind
+        // the secondary "stream already stopped" error from stopCapture.
+        NSString *failure = delegate.failure ?: error.localizedDescription;
         NSUInteger frameCount = 0;
         NSUInteger distinctFrameCount = 0;
         NSArray<NSData *> *frameSignatures = nil;

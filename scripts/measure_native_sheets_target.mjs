@@ -1,7 +1,32 @@
 // Measure rendered DOM, not spreadsheet application state or guessed cell sizes.
 // A changed/unsupported editor DOM produces a missing-target error, never a
 // screenshot of whichever viewport happens to be visible.
-export async function measureSheetsTarget(tab,target,{spreadsheetId,selectors={}}) {
+
+// Sheets widens a selection that cuts through merged cells to cover each whole
+// merge. Expand the declared range the same way, from the exported workbook's
+// merges, so the native selection can still be matched exactly.
+export function expandRangeOverMerges(range,merges=[]) {
+  const parse=value=>{const match=/^\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$/i.exec(String(value||'').trim());
+    if(!match)return null;const col=letters=>[...letters.toUpperCase()].reduce((n,c)=>n*26+c.charCodeAt(0)-64,0);
+    const [c1,r1,c2,r2]=[col(match[1]),Number(match[2]),col(match[3]||match[1]),Number(match[4]||match[2])];
+    return {c1:Math.min(c1,c2),r1:Math.min(r1,r2),c2:Math.max(c1,c2),r2:Math.max(r1,r2)};};
+  const letters=n=>{let s='';for(;n>0;n=Math.floor((n-1)/26))s=String.fromCharCode(65+(n-1)%26)+s;return s;};
+  const box=parse(range);if(!box)return range;
+  const boxes=merges.map(parse).filter(Boolean);
+  for(let changed=true;changed;) {
+    changed=false;
+    for(const m of boxes) {
+      if(m.c2<box.c1||m.c1>box.c2||m.r2<box.r1||m.r1>box.r2)continue;
+      for(const [key,pick] of [['c1',Math.min],['r1',Math.min],['c2',Math.max],['r2',Math.max]]) {
+        const value=pick(box[key],m[key]);if(value!==box[key]){box[key]=value;changed=true;}
+      }
+    }
+  }
+  const out=`${letters(box.c1)}${box.r1}:${letters(box.c2)}${box.r2}`;
+  return out===`${letters(box.c1)}${box.r1}:${letters(box.c1)}${box.r1}`?`${letters(box.c1)}${box.r1}`:out;
+}
+
+export async function measureSheetsTarget(tab,target,{spreadsheetId,selectors={},merges={}}) {
   if(target.chartIdentityError)throw Error(target.chartIdentityError);
   // Output capture happens after the recorded turn. Close the native sidebar
   // through its UI so it cannot obscure a chart that otherwise fits the viewport.
@@ -33,6 +58,7 @@ export async function measureSheetsTarget(tab,target,{spreadsheetId,selectors={}
       throw Error('Native target range exceeds the sheet size');
     }
   }
+  const normal=value=>String(value||'').replaceAll('$','').toUpperCase().replace(/^([A-Z]+\d+):\1$/, '$1');
   let previousBounds;
   for(let attempt=0;attempt<3;attempt++) {
     await tab.playwright.domSnapshot();
@@ -52,8 +78,8 @@ export async function measureSheetsTarget(tab,target,{spreadsheetId,selectors={}
         || observed.sheetName!==target.sheetName) throw Error('Observed native worksheet differs from capture target');
     let clip, nativeChartLabel;
     if(target.kind==='document') {
-      const normal=value=>String(value||'').replaceAll('$','').toUpperCase().replace(/^([A-Z]+\d+):\1$/, '$1');
-      if(normal(observed.selectedRange)===normal(target.range) && observed.selection.length) {
+      const expected=expandRangeOverMerges(target.range,merges[target.sheetName]||[]);
+      if(normal(observed.selectedRange)===normal(expected) && observed.selection.length) {
         const left=Math.min(...observed.selection.map(r=>r.x)), top=Math.min(...observed.selection.map(r=>r.y));
         const right=Math.max(...observed.selection.map(r=>r.x+r.width)), bottom=Math.max(...observed.selection.map(r=>r.y+r.height));
         clip={x:left,y:top,width:right-left,height:bottom-top};
@@ -78,7 +104,8 @@ export async function measureSheetsTarget(tab,target,{spreadsheetId,selectors={}
         && clip.x+clip.width<=observed.viewport.width && clip.y+clip.height<=observed.viewport.height) {
       const bounds=JSON.stringify({clip,grid,viewport:observed.viewport});
       if(bounds===previousBounds)return {spreadsheetId,sheetId:target.sheetId,sheetName:observed.sheetName,targetViewed:true,
-        ...(target.kind==='document'?{range:target.range}:{chartName:target.chartName,chartIndex:target.chartIndex,nativeChartLabel}),
+        ...(target.kind==='document'?{range:target.range,
+          ...(normal(observed.selectedRange)!==normal(target.range)?{capturedRange:observed.selectedRange}:{})}:{chartName:target.chartName,chartIndex:target.chartIndex,nativeChartLabel}),
         clip,viewport:observed.viewport};
       previousBounds=bounds;
     } else {

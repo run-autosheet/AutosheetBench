@@ -128,6 +128,13 @@ function isNonProductionGptForWorkVariant(text) {
   return /\[\s*dev\s*\d*\s*\]|\bdev\s*\d+\b|\bstaging\b|\bproto\s*z\b/i.test(String(text || ''));
 }
 
+function matchesTaskPaneLabel(labels) {
+  const text = labels.join(' ');
+  if (ACTIVE_PRODUCT !== 'gptforwork') return text.includes(productConfig().paneTitle);
+  if (isNonProductionGptForWorkVariant(text)) return false;
+  return text.includes(productConfig().paneTitle) || labels.some(isProductionGptForWorkRibbonLabel);
+}
+
 function walkTree(root, depth, visit) {
   if (depth > MAX_DEPTH) return;
   const role = getRole(root);
@@ -379,24 +386,21 @@ function listWindowTitles(proc) {
 
 // Find the gptforwork pane group within a specific window.
 function findPaneInWindow(win) {
-  const expected = productConfig().paneTitle;
   const matchesPane = (el, role) => {
     if (role !== 'AXGroup') return false;
     // The visible pane group normally exposes its product name through the
     // native title or description. Return on those cheap attributes before
     // querying AXTitle/AXDescription, which can block for ~30 seconds after a
     // large response or chart operation.
-    const directLabels = [getTitle(el), getDescription(el), getValue(el)].join(' ');
-    if (ACTIVE_PRODUCT === 'gptforwork' && isNonProductionGptForWorkVariant(directLabels)) return false;
-    if (directLabels.indexOf(expected) >= 0) return true;
-    const fallbackLabels = [attr(el, 'AXTitle'), attr(el, 'AXDescription')].join(' ');
-    const labels = directLabels + ' ' + fallbackLabels;
-    if (ACTIVE_PRODUCT === 'gptforwork' && isNonProductionGptForWorkVariant(labels)) return false;
-    if (fallbackLabels.indexOf(expected) >= 0) return true;
+    const directLabels = [getTitle(el), getDescription(el), getValue(el)];
+    if (ACTIVE_PRODUCT === 'gptforwork' && isNonProductionGptForWorkVariant(directLabels.join(' '))) return false;
+    if (matchesTaskPaneLabel(directLabels)) return true;
+    const labels = directLabels.concat(attr(el, 'AXTitle'), attr(el, 'AXDescription'));
+    if (matchesTaskPaneLabel(labels)) return true;
     // Copilot's native task-pane group can expose the product name only as
     // an Accessibility description, while its child WebView carries the
     // longer "Excel Copilot Chat Add-in" description.
-    return ACTIVE_PRODUCT === 'copilot' && /\bcopilot\b/i.test(labels);
+    return ACTIVE_PRODUCT === 'copilot' && /\bcopilot\b/i.test(labels.join(' '));
   };
   // Current Excel builds expose every supported task pane as a direct child
   // of the window split view. A miss means the pane is not attached yet. Do
@@ -436,7 +440,6 @@ function findConflictingTaskPaneCloseButton(win) {
 }
 
 function findTaskPaneTab(win) {
-  const expected = productConfig().paneTitle;
   let kids;
   try { kids = win.uiElements(); } catch (e) { return null; }
   for (let i = kids.length - 1; i >= 0; i--) {
@@ -453,8 +456,7 @@ function findTaskPaneTab(win) {
         try { tabs = paneKids[k].uiElements(); } catch (e) { continue; }
         for (let n = tabs.length - 1; n >= 0; n--) {
           if (getRole(tabs[n]) !== 'AXTab') continue;
-          const labels = [getTitle(tabs[n]), getDescription(tabs[n])].join(' ');
-          if (labels.indexOf(expected) >= 0) return tabs[n];
+          if (matchesTaskPaneLabel([getTitle(tabs[n]), getDescription(tabs[n])])) return tabs[n];
         }
       }
     }
@@ -873,41 +875,27 @@ function textSignature(text) {
   return value.length + ':' + hash.toString(16);
 }
 
-function captureAccessibleTailSignature(root) {
-  const stack = [root];
-  const lines = [];
-  let visited = 0;
-  // Only the tail of the WebView is needed: it contains the newest user turn,
-  // response, and composer. Bounding this walk keeps large benchmark answers
-  // cheap to poll while still detecting content added after submission.
-  while (stack.length > 0 && visited < 800 && lines.length < 160) {
-    const el = stack.pop();
-    const role = getRole(el);
-    if (!role) continue;
-    visited += 1;
-    if (role === 'AXStaticText' || role === 'AXHeading' || role === 'AXTextArea' || role === 'AXTextField') {
-      const value = readableElementText(el);
-      if (value && !/^type your prompt here(?:\s*\|.*)?$/i.test(value)) lines.push(role + ':' + value);
-    }
-    let kids;
-    try { kids = el.uiElements(); } catch (e) { continue; }
-    for (let i = 0; kids && i < kids.length; i++) stack.push(kids[i]);
-  }
-  if (lines.length === 0) return null;
-  return 'ax:' + textSignature(lines.reverse().join('\n'));
-}
-
 function captureLatestResponseSignature(root) {
-  // Completion compares semantic text only; fetching DOM classes for every
-  // node can exhaust the polling budget on long native conversations.
-  const latest = findFirstReverseLimitedLight(root, 300, (el, role) => {
-    if (role !== 'AXStaticText' && role !== 'AXHeading') return false;
+  // The footer is shared by the conversation, and two replies can end in
+  // exactly the same sentence. Compare several fragments above the footer,
+  // stopping at the newest user-message controls before reading its echo.
+  let insideConversation = false;
+  const lines = [];
+  findFirstReverseLimitedLight(root, 300, (el, role) => {
+    if (!['AXButton', 'AXPopUpButton', 'AXStaticText', 'AXHeading'].includes(role)) return false;
     const value = readableElementText(el).trim();
-    if (value.length < 20) return false;
-    return !/^(?:type your prompt here|no conversations in this file|examples|docs|demo|history|new|contact support|what's new)/i.test(value);
+    if (role === 'AXButton' || role === 'AXPopUpButton') {
+      if (!insideConversation) {
+        insideConversation = /^copy (?:conversation|response|answer)$/i.test(value);
+        return false;
+      }
+      return /^(?:save|usage|retry|edit)$/i.test(value);
+    }
+    if (insideConversation && /^no conversations in this file\b/i.test(value)) return true;
+    if (insideConversation && value) lines.push(value);
+    return lines.length >= 12;
   });
-  if (!latest) return null;
-  return 'latest:' + textSignature(readableElementText(latest).trim());
+  return lines.length ? 'latest:' + textSignature(lines.reverse().join('\n')) : null;
 }
 
 function paneContainsSubmittedPrompt(root, prompt) {
@@ -950,7 +938,7 @@ function captureConversationSignature(root) {
 }
 
 function captureFinalAnswerBaseline(root) {
-  if (ACTIVE_PRODUCT === 'gptforwork') return captureAccessibleTailSignature(root);
+  if (ACTIVE_PRODUCT === 'gptforwork') return captureLatestResponseSignature(root);
   if (ACTIVE_PRODUCT === 'chatgpt' || ACTIVE_PRODUCT === 'copilot') {
     return captureConversationSignature(root);
   }
@@ -1035,7 +1023,7 @@ function scanMetadataPane(root) {
     if (role === 'AXButton') {
       const title = getTitle(el).trim();
       const isModelTrigger = dom.indexOf('_trigger_') >= 0;
-      if (isModelTrigger && !model && /\b(GPT|Claude|Gemini|Luna|Opus|Sonnet|Haiku|Fable|DeepSeek|Astra|Grok)\b/i.test(title)) model = title;
+      if (isModelTrigger && !model && /\b(GPT|Claude|Gemini|Luna|Opus|Sonnet|Haiku|Qwen\d*|Fable|DeepSeek|Astra|Grok)\b/i.test(title)) model = title;
       if (isModelTrigger && !reasoning && /^(low|medium|high|none|minimal)$/i.test(title)) reasoning = title;
     }
     if (ACTIVE_PRODUCT === 'claude' && !model &&
@@ -1154,7 +1142,7 @@ function scanConfigurationPane(root) {
 // In a window, find the production Home-ribbon button, never a DEV, STAGING
 // or other development variant.
 function isProductionGptForWorkRibbonLabel(label) {
-  return /^(?:gpt for excel word|gpt for excel word [–-] autosheet)$/.test(normText(label));
+  return /^(?:gpt for excel word|gpt for excel(?: word)? [–-] autosheet)$/.test(normText(label));
 }
 
 function findRibbonButton(win) {
@@ -1775,7 +1763,7 @@ function findConfigTrigger(pane, kind) {
     if (role !== 'AXButton' || dom.indexOf('_trigger_') < 0) return false;
     const title = getTitle(el).trim();
     return kind === 'model'
-      ? /\b(GPT|Claude|Gemini|Luna|Opus|Sonnet|Haiku|Fable|DeepSeek|Astra|Grok)\b/i.test(title)
+      ? /\b(GPT|Claude|Gemini|Luna|Opus|Sonnet|Haiku|Qwen\d*|Fable|DeepSeek|Astra|Grok)\b/i.test(title)
       : /^(low|medium|high|none|minimal)$/i.test(title);
   });
 }
