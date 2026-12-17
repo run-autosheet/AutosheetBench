@@ -14,9 +14,11 @@ import {captureTargetedSheetsImages, processTargetScreenshot, processTargetScree
 import {prepareEvaluationRows, evaluatePreparedRow} from './evaluate.mjs';
 import {completeEvaluationImages} from './evaluation_images.mjs';
 import {createAtomicSheetsEvidenceWorkflow, captureAtomicSheets, sheetsCapturePlan, measureSheetsTarget, resolveSheetsChartIdentity} from './sheets_capture.mjs';
+import {expandRangeOverMerges} from './measure_native_sheets_target.mjs';
 import {buildExternalArtifactBundle} from '../lib/agent/artifacts.js';
 import {captureExternalWorkbookArtifacts} from '../lib/agent/externalCapture.js';
 import {acquireCaptureLocks,nativeSessionLock} from './capture_locks.mjs';
+import {refreshFailedSheetsTargets} from './capture_session.mjs';
 
 // Lock tests must never borrow or modify a real user's active session lease.
 const lockDirectory=fs.mkdtempSync(path.join(os.tmpdir(),'atomic-test-native-lock-'));
@@ -470,6 +472,56 @@ test('Sheets binds a sole untitled or renamed chart by native ID and unchanged a
   assert.ok(resolveSheetsChartIdentity(target,output,input,[{...native[0],chartTitle:'Other'}]).chartIdentityError);
 });
 
+test('Sheets binds a newly created untitled chart only when native identity is unique',()=>{
+  const target={kind:'chart',sheetName:'Cash Flow',chartName:'Chart 1',chartIndex:1,anchorCell:'D1'};
+  const output=[{...target,anchorCell:'D1'}],native=[{sheetName:'Cash Flow',chartId:42}];
+  const result=resolveSheetsChartIdentity(target,output,[],native);
+  assert.equal(result.nativeUniqueChart,true);assert.equal(result.nativeChartId,42);
+  assert.equal(result.anchorRange,'D1');
+  assert.ok(resolveSheetsChartIdentity(target,output,[],[...native,{sheetName:'Cash Flow',chartId:43}]).chartIdentityError);
+  assert.ok(resolveSheetsChartIdentity(target,[{...output[0],anchorCell:'E1'}],[],native).chartIdentityError);
+});
+
+test('Sheets can target a sole native chart omitted from XLSX only when all charts are requested',async t=>{
+  const {dir,workbook}=await fixture(t,'google_sheets');
+  const taskJson=captureSpec(dir),spec=JSON.parse(fs.readFileSync(taskJson));
+  spec.compare={sheetScreenshots:[{sheet:'Data',range:'A1:B3'}],captureAllCharts:true};
+  fs.writeFileSync(taskJson,JSON.stringify(spec));
+  const snapshot={id:'sheet-id',sheets:[{sheetId:1,title:'Data',charts:[{chartId:42,chartTitle:'Histogram'}]}]};
+  const plan=await sheetsCapturePlan({taskJson,taskDir:dir,workbook,snapshot});
+  const chart=plan.targets.find(t=>t.kind==='chart');
+  assert.equal(chart.nativeChartId,42);assert.equal(chart.nativeOnlyChart,true);
+  const ambiguous={...snapshot,sheets:[{...snapshot.sheets[0],charts:[...snapshot.sheets[0].charts,{chartId:43,chartTitle:'Other'}]}]};
+  assert.equal((await sheetsCapturePlan({taskJson,taskDir:dir,workbook,snapshot:ambiguous})).targets.filter(t=>t.kind==='chart').length,0);
+});
+
+test('Sheets retry adds a sole native-only chart while preserving the original image',async t=>{
+  const {dir,workbook,bytes,metadata}=await fixture(t,'google_sheets');optIn(dir,workbook,metadata);
+  const tab=sheetsTab(bytes),plan=sheetPlan(dir,workbook);plan.targets=plan.targets.slice(0,1);
+  const measureTarget=async(tab,target)=>({spreadsheetId:'sheet-id',sheetId:1,sheetName:'Data',targetViewed:true,
+    ...(target.kind==='document'?{range:target.range}:{chartName:target.chartName,chartIndex:target.chartIndex,nativeChartLabel:'Histogram'}),
+    clip:{x:10,y:20,width:50,height:60},viewport:{width:200,height:160}});
+  const first=await captureTargetedSheetsImages(tab,plan,{measureTarget});
+  const native={kind:'chart',sheetName:'Data',sheetId:1,chartName:'Chart 1',chartIndex:1,nativeOnlyChart:true,
+    nativeUniqueChart:true,nativeChartId:42,nativeChartTitle:'Histogram'};
+  const retry=await captureTargetedSheetsImages(tab,{...plan,targets:[...plan.targets,native],retryMissing:true,captureRole:'evaluator'},
+    {measureTarget,verifySource:async()=>{}});
+  assert.equal(retry.images.length,2);assert.equal(retry.images[0].file,first.images[0].file);
+  assert.equal(retry.images[1].nativeChartId,42);
+});
+
+test('Sheets retries can refresh only the same previously unmapped chart identity',()=>{
+  const old={kind:'chart',sheetName:'Cash Flow',chartName:'Chart 1',chartIndex:1,
+    sheetId:7,anchorCell:'D1',chartIdentityError:'unmapped'};
+  const fresh={kind:'chart',sheetName:'Cash Flow',chartName:'Chart 1',chartIndex:1,
+    sheetId:7,anchorCell:'D1',nativeUniqueChart:true,nativeChartId:42};
+  assert.deepEqual(refreshFailedSheetsTargets([old],[fresh],'google_sheets'),[fresh]);
+  assert.deepEqual(refreshFailedSheetsTargets([old],[{...fresh,sheetId:8}],'google_sheets'),[old]);
+  assert.deepEqual(refreshFailedSheetsTargets([old],[{...fresh,anchorCell:'E1'}],'google_sheets'),[old]);
+  assert.deepEqual(refreshFailedSheetsTargets([old],[fresh,fresh],'google_sheets'),[old]);
+  assert.deepEqual(refreshFailedSheetsTargets([old],[fresh],'microsoft_excel'),[old]);
+});
+
 test('Sheets selects a unique native title instead of DOM ordinal and rejects title drift',async t=>{
   const {bytes}=await fixture(t,'google_sheets'),tab=sheetsTab(bytes),original=tab.playwright.evaluate;
   let charts=[{x:10,y:20,width:50,height:60,label:'Other chart  Press Enter'},
@@ -656,6 +708,39 @@ test('Sheets target identity reads the visible caption without hidden comment co
   assert.equal(observed.sheetName,'Data');assert.equal(observed.targetViewed,true);
   caption='Another sheet';
   await assert.rejects(()=>measureSheetsTarget(tab,target,{spreadsheetId:'sheet-id'}),/worksheet differs/);
+});
+
+test('Merged cells widen a declared range the way Sheets widens the selection',()=>{
+  const merges=['A1:L1','J3:K3','J4:K4','D4:E4','N10:O11'];
+  assert.equal(expandRangeOverMerges('A1:J4',merges),'A1:L4');
+  assert.equal(expandRangeOverMerges('A3:B4',merges),'A3:B4');
+  assert.equal(expandRangeOverMerges('B2',['A1:C3']),'A1:C3');
+  assert.equal(expandRangeOverMerges('A2:B2',['B2:C3','C3:D5']),'A2:D5');
+  assert.equal(expandRangeOverMerges('$A$5:$B$6',merges),'A5:B6');
+});
+
+test('Sheets accepts only the merge-widened native selection and records it',async()=>{
+  let nameBox='A1:L4';
+  const selected={getBoundingClientRect:()=>({x:10,y:20,width:100,height:60})};
+  const tab={url:async()=> 'https://docs.google.com/spreadsheets/d/sheet-id/edit#gid=1',playwright:{
+    locator:()=>({fill:async()=>{},press:async()=>{}}),domSnapshot:async()=>'',
+    evaluate:async(fn,args)=>vm.runInNewContext('('+fn.toString()+')',{
+      document:{querySelector:selector=>selector==='.docs-sheet-active-tab'
+        ? {textContent:'0Data',querySelector:()=>({textContent:'Data'})}
+        : selector==='.grid-container'?{getBoundingClientRect:()=>({x:0,y:0,width:400,height:300})}
+        : {value:nameBox},querySelectorAll:selector=>selector==='.selection-border, .active-cell-border'?[selected]:[]},
+      innerWidth:400,innerHeight:300,getComputedStyle:()=>({visibility:'visible'}),
+    })(args),
+  }};
+  const target={kind:'document',sheetId:1,sheetName:'Data',range:'A1:J4'};
+  await assert.rejects(()=>measureSheetsTarget(tab,target,{spreadsheetId:'sheet-id'}),/bounds were not observed/);
+  const merges={Data:['A1:L1','J3:K4'],Other:['A1:Z99']};
+  const observed=await measureSheetsTarget(tab,target,{spreadsheetId:'sheet-id',merges});
+  assert.equal(observed.range,'A1:J4');assert.equal(observed.capturedRange,'A1:L4');
+  nameBox='A1:Z99';
+  await assert.rejects(()=>measureSheetsTarget(tab,target,{spreadsheetId:'sheet-id',merges}),/bounds were not observed/);
+  nameBox='A1:J4';
+  assert.equal((await measureSheetsTarget(tab,target,{spreadsheetId:'sheet-id'})).capturedRange,undefined);
 });
 
 test('Sheets closes the native sidebar and rejects targets outside the visible grid',async t=>{
