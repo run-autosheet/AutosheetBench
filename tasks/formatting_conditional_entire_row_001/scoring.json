@@ -1,0 +1,11 @@
+{
+  "weights": {
+    "rendering": 1,
+    "structure": 1
+  },
+  "passThreshold": 1,
+  "criticalChecks": [
+    "rendering",
+    "structure"
+  ]
+}
