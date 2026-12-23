@@ -98,6 +98,12 @@ def _protected_sheets_from_api(spreadsheet, candidate_path):
             title = sheet["properties"]["title"]
             if title not in workbook.sheetnames:
                 return None
+            # The Drive connector returns a projected spreadsheet resource and
+            # can omit protectedRanges even when the Sheet is protected. An
+            # absent field in that wrapper is not a negative observation. Raw
+            # Sheets API responses still omit empty lists by design.
+            if ("created_time" in spreadsheet or "modified_time" in spreadsheet) and "protectedRanges" not in sheet:
+                continue
             sheet_id = sheet["properties"].get("sheetId")
             observed[title] = any(
                 not item.get("warningOnly") and not item.get("unprotectedRanges")
